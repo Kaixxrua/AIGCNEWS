@@ -39,6 +39,7 @@ JobSource = Literal[
     "x_media_warmup",
     "document_semantic_sync",
     "payment_order_closing",
+    "shinydesk_fulfillment_recovery",
     "ui_library_discovery",
     "ui_library_x_discovery",
 ]
@@ -340,6 +341,14 @@ PAYMENT_ORDER_CLOSING_JOB = IntervalJobDescriptor(
     timezone="Asia/Shanghai",
 )
 
+
+SHINYDESK_FULFILLMENT_RECOVERY_JOB = IntervalJobDescriptor(
+    id="shinydesk_fulfillment_recovery",
+    source="shinydesk_fulfillment_recovery",
+    name="ShinyDesk fulfillment recovery",
+    schedule=IntervalSchedule(minutes=5),
+    timezone="UTC",
+)
 
 UI_LIBRARY_JOBS: tuple[CronJobDescriptor, ...] = (
     CronJobDescriptor(id="ui_library_discovery", source="ui_library_discovery",

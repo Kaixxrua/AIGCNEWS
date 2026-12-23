@@ -52,7 +52,15 @@ class ShinyDeskOrderRepository(Protocol):
 
     def record_error(self, *, order_id: int, error: str) -> None: ...
 
-    def claim_email(self, *, order_id: int) -> dict[str, Any] | None: ...
+    def list_recovery_candidates(
+        self, *, paid_since: datetime, quiet_before: datetime, include_email: bool, limit: int
+    ) -> list[tuple[int, str]]: ...
+
+    def claim_issue_recovery(
+        self, *, order_id: int, paid_since: datetime, quiet_before: datetime
+    ) -> dict[str, Any] | None: ...
+
+    def claim_email(self, *, order_id: int, for_recovery: bool = False) -> dict[str, Any] | None: ...
 
     def finish_email(self, *, order_id: int, status: str) -> None: ...
 
@@ -187,7 +195,39 @@ class InMemoryShinyDeskOrderRepository:
             if order_id in self._rows:
                 self._update(order_id, last_error=error[:500])
 
-    def claim_email(self, *, order_id: int) -> dict[str, Any] | None:
+    @staticmethod
+    def _recovery_eligible(row: dict[str, Any], paid_since: datetime, quiet_before: datetime) -> bool:
+        return bool(
+            row["paid_at"] and row["paid_at"] >= paid_since
+            and row["updated_at"] <= quiet_before and row["paypal_order_id"]
+            and row["paypal_capture_id"] and not row["dispute_status"] and not row["revoked_at"]
+        )
+
+    def list_recovery_candidates(
+        self, *, paid_since: datetime, quiet_before: datetime, include_email: bool, limit: int
+    ) -> list[tuple[int, str]]:
+        with self._lock:
+            rows = sorted(self._rows.values(), key=lambda row: (row["updated_at"], row["id"]))
+            return [
+                (row["id"], row["status"]) for row in rows
+                if self._recovery_eligible(row, paid_since, quiet_before)
+                and (row["status"] == "paid" and not row["license_code"]
+                     or include_email and row["status"] == "fulfilled" and row["license_code"]
+                     and row["payer_email"] and row["email_status"] in ("none", "failed")
+                     and row["email_attempts"] < EMAIL_MAX_ATTEMPTS)
+            ][:limit]
+
+    def claim_issue_recovery(
+        self, *, order_id: int, paid_since: datetime, quiet_before: datetime
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._rows.get(order_id)
+            if (row is None or row["status"] != "paid" or row["license_code"]
+                    or not self._recovery_eligible(row, paid_since, quiet_before)):
+                return None
+            return self._update(order_id)
+
+    def claim_email(self, *, order_id: int, for_recovery: bool = False) -> dict[str, Any] | None:
         with self._lock:
             row = self._rows.get(order_id)
             if (
@@ -196,6 +236,7 @@ class InMemoryShinyDeskOrderRepository:
                 or row["email_status"] not in ("none", "failed")
                 or row["email_attempts"] >= EMAIL_MAX_ATTEMPTS
                 or not row["payer_email"]
+                or (for_recovery and bool(row["dispute_status"]))
             ):
                 return None
             return self._update(order_id, email_status="sending", email_attempts=row["email_attempts"] + 1)

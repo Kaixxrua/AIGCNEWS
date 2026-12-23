@@ -52,17 +52,26 @@ async def send_license_email(
     order: Mapping[str, Any],
     site_url: str,
     send_plain: SendPlain | None,
+    for_recovery: bool = False,
 ) -> str:
     """返回最终 email_status；未抢到发送权（已发/正在发/次数用尽）返回 'unchanged'。"""
-    claimed = await asyncio.to_thread(orders.claim_email, order_id=int(order["id"]))
+    claimed = await asyncio.to_thread(
+        orders.claim_email, order_id=int(order["id"]), for_recovery=for_recovery
+    )
     if claimed is None:
         return "unchanged"
+    recipient = str(claimed["payer_email"]).strip()
+    # Never guess a corrected address for an activation secret.
+    if recipient.rpartition("@")[2].casefold() == "gamil.com":
+        logger.warning("[ShinyDesk] license email skipped: order_no=%s reason=known_domain_typo", claimed["order_no"])
+        await asyncio.to_thread(orders.finish_email, order_id=int(order["id"]), status="skipped")
+        return "skipped"
     if send_plain is None:
         await asyncio.to_thread(orders.finish_email, order_id=int(order["id"]), status="skipped")
         return "skipped"
     subject, body = render_license_email(claimed, site_url=site_url)
     try:
-        await send_plain(str(claimed["payer_email"]), subject, body)
+        await send_plain(recipient, subject, body)
     except EmailServiceError as exc:
         logger.warning("[ShinyDesk] license email failed: order_no=%s error=%s", claimed["order_no"], exc)
         await asyncio.to_thread(orders.finish_email, order_id=int(order["id"]), status="failed")

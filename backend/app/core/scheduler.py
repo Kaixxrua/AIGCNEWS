@@ -45,6 +45,7 @@ from backend.app.core.scheduler_registry import (
     DAILY_BRIEFING_JOB,
     NEW_WORDS_JOB,
     PAYMENT_ORDER_CLOSING_JOB,
+    SHINYDESK_FULFILLMENT_RECOVERY_JOB,
     SOURCE_JOB_DESCRIPTORS,
     SUBSCRIPTION_DISPATCH_JOB,
     UI_LIBRARY_JOBS,
@@ -64,6 +65,7 @@ from backend.app.repositories.application_repository_factory import (
 from backend.app.repositories.conversation_repository import ConversationCleanupWriter
 from backend.app.repositories.payment_order_repository import PaymentOrderWriter
 from backend.app.repositories.rank_snapshot_repository import RankSnapshotRepository
+from backend.app.repositories.shinydesk_order_repository import ShinyDeskOrderRepository
 from backend.app.services.briefing.dispatch import (
     BRIEFING_SOURCES,
     BriefingSourceFailureHook,
@@ -1172,8 +1174,10 @@ class ApplicationSchedulerRuntime:
         # 邮件池配额计数/熔断依赖 Redis；None 时护栏 fail-open（仅纯 failover），
         # 与 EmailPoolQuotaStore 契约一致。
         redis_client: Any | None = None,
+        shinydesk_orders: ShinyDeskOrderRepository | None = None,
     ) -> None:
         self.repositories = repositories
+        self._shinydesk_orders = shinydesk_orders
         self.scheduler = scheduler or AsyncIOScheduler(timezone=timezone_name)
         self._semantic_search_enabled = semantic_search_enabled
         self._semantic_search_warmup = semantic_search_warmup
@@ -1567,6 +1571,37 @@ class ApplicationSchedulerRuntime:
             )
         )
 
+    async def _run_shinydesk_fulfillment_recovery_job(self) -> None:
+        from backend.app.services.email_service import build_email_service
+        from backend.app.services.shinydesk.license_client import build_license_client
+        from backend.app.services.shinydesk.product import load_config
+        from backend.app.services.shinydesk.recovery import recover_fulfillment
+
+        async def run() -> bool:
+            orders = self._shinydesk_orders
+            config = load_config()
+            if orders is None or not self._payments_enabled_effective() or not config.enabled:
+                return True
+            client = await asyncio.to_thread(build_license_client, config)
+            if client is None:
+                logger.error("[ShinyDesk] recovery cannot start: license service is not configured")
+                return False
+            try:
+                mailer = build_email_service(self._redis_client)
+                send_plain = mailer.send_plain_message if mailer.delivery_configured else None
+            except Exception:
+                logger.exception("[ShinyDesk] recovery mailer unavailable")
+                send_plain = None
+            recovered = await recover_fulfillment(
+                orders=orders, license_client=client, error_events=self.repositories.error_events,
+                site_url=config.site_url, send_plain=send_plain,
+            )
+            return recovered and send_plain is not None
+
+        await self._run_tracked(
+            lambda: self._guarded(SHINYDESK_FULFILLMENT_RECOVERY_JOB.id, run)
+        )
+
     async def _run_ui_library_discovery_job(self) -> None:
         from backend.app.core.config import settings
         from backend.app.services.ui_discovery import discover_web
@@ -1653,6 +1688,8 @@ class ApplicationSchedulerRuntime:
             return SUBSCRIPTION_DISPATCH_JOB
         if job_id == CONVERSATION_CLEANUP_JOB.id:
             return CONVERSATION_CLEANUP_JOB
+        if job_id == SHINYDESK_FULFILLMENT_RECOVERY_JOB.id and self._shinydesk_orders is not None:
+            return SHINYDESK_FULFILLMENT_RECOVERY_JOB
         if job_id == "payment_order_closing" and self._payments_enabled_effective():
             return PAYMENT_ORDER_CLOSING_JOB
         if job_id == "project_semantic_warmup" and self._semantic_search_enabled:
@@ -1674,6 +1711,8 @@ class ApplicationSchedulerRuntime:
             return self._run_subscription_dispatch_job
         if descriptor.id == CONVERSATION_CLEANUP_JOB.id:
             return self._run_conversation_cleanup_job
+        if descriptor.id == SHINYDESK_FULFILLMENT_RECOVERY_JOB.id:
+            return self._run_shinydesk_fulfillment_recovery_job if self._shinydesk_orders is not None else None
         if descriptor.source == "payment_order_closing":
             if not self._payments_enabled_effective():
                 return None
@@ -1865,6 +1904,11 @@ class ApplicationSchedulerRuntime:
         else:
             logger.info("[Scheduler] 支付开关关闭，跳过支付订单超时关单任务。")
 
+        if self._shinydesk_orders is not None:
+            recovery = self._effective_descriptor(SHINYDESK_FULFILLMENT_RECOVERY_JOB)
+            if recovery is not None:
+                _register_job(self.scheduler, recovery, self._run_shinydesk_fulfillment_recovery_job)
+
         for base in UI_LIBRARY_JOBS:
             descriptor = self._effective_descriptor(base)
             if descriptor is not None and not self._is_source_job_suppressed(descriptor):
@@ -1977,6 +2021,7 @@ def create_scheduler_runtime(
     semantic_search_warmup: Any | None = None,
     job_config_overrides: Mapping[str, Any] | None = None,
     redis_client: Any | None = None,
+    shinydesk_orders: ShinyDeskOrderRepository | None = None,
 ) -> ApplicationSchedulerRuntime:
     from backend.app.core.config import settings
 
@@ -2009,4 +2054,5 @@ def create_scheduler_runtime(
         zero_ingest_threshold=_zero_ingest_threshold_from_env(),
         zero_ingest_watch_sources=_zero_ingest_watch_sources_from_env(),
         redis_client=redis_client,
+        shinydesk_orders=shinydesk_orders,
     )

@@ -142,6 +142,7 @@ class MainLifespanTests(unittest.IsolatedAsyncioTestCase):
                 enabled=False,
                 job_config_overrides={},
                 semantic_search_warmup=project_search_runtime.warmup_semantic_search,
+                shinydesk_orders=app.state.shinydesk_orders,
                 redis_client=redis_client,
             )
             scheduler_runtime.start.assert_not_called()
@@ -258,6 +259,7 @@ class MainLifespanTests(unittest.IsolatedAsyncioTestCase):
             enabled=True,
             job_config_overrides={},
             semantic_search_warmup=project_search_runtime.warmup_semantic_search,
+            shinydesk_orders=app.state.shinydesk_orders,
             redis_client=redis_client,
         )
         scheduler_runtime.stop.assert_awaited_once_with()

@@ -23,6 +23,10 @@ _PROJECTION = """
     revoked_at, created_at, updated_at
 """
 _CALLBACK_PAYLOAD_MAX_CHARS = 8192
+_RECOVERY_WINDOW = """
+    paid_at >= %s AND updated_at <= %s AND revoked_at IS NULL AND dispute_status = ''
+    AND NULLIF(paypal_order_id, '') IS NOT NULL AND NULLIF(paypal_capture_id, '') IS NOT NULL
+"""
 
 
 class PostgresShinyDeskOrderRepository:
@@ -141,7 +145,38 @@ class PostgresShinyDeskOrderRepository:
             (error[:500], int(order_id)),
         )
 
-    def claim_email(self, *, order_id: int) -> dict[str, Any] | None:
+    def list_recovery_candidates(
+        self, *, paid_since: datetime, quiet_before: datetime, include_email: bool, limit: int
+    ) -> list[tuple[int, str]]:
+        with self._database.transaction() as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"""
+                    SELECT id, status FROM shinydesk_orders
+                    WHERE {_RECOVERY_WINDOW}
+                      AND ((status = 'paid' AND NULLIF(license_code, '') IS NULL)
+                           OR (%s AND status = 'fulfilled' AND NULLIF(license_code, '') IS NOT NULL
+                               AND payer_email <> '' AND email_status IN ('none', 'failed')
+                               AND email_attempts < %s))
+                    ORDER BY updated_at, id LIMIT %s
+                    """,
+                    (paid_since, quiet_before, include_email, EMAIL_MAX_ATTEMPTS, limit),
+                )
+                return [(int(row["id"]), str(row["status"])) for row in cursor.fetchall()]
+
+    def claim_issue_recovery(
+        self, *, order_id: int, paid_since: datetime, quiet_before: datetime
+    ) -> dict[str, Any] | None:
+        # PostgreSQL rechecks eligibility if a concurrent update wins.
+        return self._update_returning(
+            f"""
+            UPDATE shinydesk_orders SET updated_at = CURRENT_TIMESTAMP
+            WHERE id = %s AND status = 'paid' AND NULLIF(license_code, '') IS NULL AND {_RECOVERY_WINDOW}
+            """,
+            (int(order_id), paid_since, quiet_before),
+        )
+
+    def claim_email(self, *, order_id: int, for_recovery: bool = False) -> dict[str, Any] | None:
         return self._update_returning(
             """
             UPDATE shinydesk_orders
@@ -149,8 +184,9 @@ class PostgresShinyDeskOrderRepository:
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = %s AND status = 'fulfilled' AND email_status IN ('none', 'failed')
               AND email_attempts < %s AND payer_email <> ''
+              AND (NOT %s OR dispute_status = '')
             """,
-            (int(order_id), EMAIL_MAX_ATTEMPTS),
+            (int(order_id), EMAIL_MAX_ATTEMPTS, for_recovery),
         )
 
     def finish_email(self, *, order_id: int, status: str) -> None:

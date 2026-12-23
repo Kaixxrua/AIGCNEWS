@@ -90,6 +90,7 @@ from backend.app.repositories.postgres_error_event_repository import (
 from backend.app.repositories.postgres_mcp_metrics_checkpoint_repository import (
     PostgresMcpMetricsCheckpointRepository,
 )
+from backend.app.repositories.postgres_shinydesk_order_repository import PostgresShinyDeskOrderRepository
 from backend.app.services.ai_ops import create_ai_ops_service
 from backend.app.services.auth.default_admin_bootstrap import ensure_default_admin
 from backend.app.services.auth.oauth.runtime_config import configure_oauth_settings_reader
@@ -418,6 +419,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 job_configs = {config.job_id: config for config in configs}
             except Exception as exc:
                 logger.warning("[Startup] 加载调度器配置失败（非致命）: %s", exc)
+        shinydesk_orders = PostgresShinyDeskOrderRepository(postgres_database)
+        app.state.shinydesk_orders = shinydesk_orders
         scheduler_runtime = create_scheduler_runtime(
             app.state.application_repositories,
             enabled=scheduler_enabled,
@@ -425,6 +428,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 project_search_runtime.warmup_semantic_search
             ),
             job_config_overrides=job_configs,
+            shinydesk_orders=shinydesk_orders,
             # 简报/订阅派发链路的邮件池配额护栏依赖 Redis（缺省 fail-open）
             redis_client=getattr(app.state, "redis", None),
         )

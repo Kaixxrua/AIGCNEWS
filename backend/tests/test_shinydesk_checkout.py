@@ -12,7 +12,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
@@ -443,3 +445,71 @@ def test_flag_off_leaves_shinydesk_webhooks_to_membership_logic(shop: Any, monke
     response = _webhook(shop, shop.paypal.completed_event(order["paypal_order_id"]))
     assert response.status_code == 404  # 会员表里没有 SD 单：与未知单号同形，PayPal 稍后重发
     assert shop.license_api.issued == 0
+
+
+def test_worker_recovers_paid_webhook_without_buyer_return(shop: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.app.repositories import shinydesk_order_repository
+    from backend.app.services.shinydesk.recovery import recover_fulfillment
+
+    order = _create(shop)
+    shop.paypal.approve(order["paypal_order_id"])
+    shop.license_api.down = True
+    assert _webhook(shop, shop.paypal.approved_event(order["paypal_order_id"])).status_code == 200
+    row = _row(shop, order)
+    assert row["status"] == "paid" and not row["license_code"]
+
+    # The PayPal fixture intentionally uses a historical capture timestamp.
+    now = datetime.now(timezone.utc) + timedelta(minutes=6)
+    shop.orders._rows[row["id"]]["paid_at"] = now - timedelta(minutes=6)
+    monkeypatch.setattr(shinydesk_order_repository, "_now", lambda: now)
+    shop.license_api.down = False
+
+    async def send_plain(to: str, subject: str, body: str) -> None:
+        shop.sent.append((to, subject, body))
+
+    async def both():
+        kwargs = dict(
+            orders=shop.orders, license_client=shop.state.license_client,
+            error_events=shop.error_events, site_url=SITE, send_plain=send_plain, now=now,
+        )
+        return await asyncio.gather(recover_fulfillment(**kwargs), recover_fulfillment(**kwargs))
+
+    assert asyncio.run(both()) == [True, True]
+    row = _row(shop, order)
+    assert row["status"] == "fulfilled" and row["email_status"] == "sent"
+    assert len(shop.license_api.purchases) == 1 and len(shop.sent) == 1
+
+
+def test_worker_retries_mail_without_replaying_old_or_disputed_orders(shop: Any) -> None:
+    from backend.app.services.shinydesk.recovery import recover_fulfillment
+
+    order = _create(shop)
+    shop.paypal.approve(order["paypal_order_id"])
+    assert _confirm(shop, order).status_code == 200
+    shop.sent.clear()
+    row = _row(shop, order)
+    now = datetime.now(timezone.utc)
+    shop.orders._rows[row["id"]]["paid_at"] = now
+    shop.orders.finish_email(order_id=row["id"], status="failed")
+
+    async def send_plain(to: str, subject: str, body: str) -> None:
+        shop.sent.append((to, subject, body))
+
+    kwargs = dict(orders=shop.orders, license_client=shop.state.license_client,
+                  error_events=shop.error_events, site_url=SITE, send_plain=send_plain)
+    assert asyncio.run(recover_fulfillment(**kwargs, now=now + timedelta(days=2)))
+    assert not shop.sent
+    shop.orders.set_dispute_status(order_id=row["id"], dispute_status="OPEN")
+    assert asyncio.run(recover_fulfillment(**kwargs, now=now + timedelta(minutes=6)))
+    assert not shop.sent
+    shop.orders.set_dispute_status(order_id=row["id"], dispute_status="")
+    assert asyncio.run(recover_fulfillment(**kwargs, now=now + timedelta(minutes=6)))
+    assert len(shop.sent) == 1 and _row(shop, order)["email_status"] == "sent"
+
+
+def test_email_skips_known_typo_without_rewriting_address(shop: Any) -> None:
+    order = _create(shop)
+    shop.paypal.approve(order["paypal_order_id"], email="buyer@gamil.com")
+    body = _confirm(shop, order).json()
+    assert body["status"] == "fulfilled" and body["email_status"] == "skipped"
+    assert _row(shop, order)["payer_email"] == "buyer@gamil.com" and not shop.sent
