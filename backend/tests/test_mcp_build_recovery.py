@@ -141,3 +141,45 @@ def test_probe_uses_same_cache_and_fresh_offline_step(monkeypatch):
     r.probe({'bare': '/fake'}, 'b' * 40)
     r.probe({'bare': '/fake'}, 'b' * 40)
     assert len(calls) == 2 and calls[0] != calls[1]
+
+def test_frontend_recovery_requires_its_own_failure_and_budget(setup):
+    c, db, sha, _, log, _ = setup
+    assert not r.request(c, db, sha, component='frontend',
+                         check=lambda *args: pytest.fail('wrong component'))
+    log.write_text(r.NPM_STEP + '\nExit handler never called!\nfrontend/Dockerfile')
+    assert not r.request(c, db, sha, check=lambda *args: pytest.fail('wrong component'))
+    assert r.request(c, db, sha, component='frontend', check=lambda *args: None)
+    assert meta(db, 'release')['recovery_stage'] == 'frontend-build'
+    assert meta(db, 'frontend_build_recovery:' + sha)['prior_attempt'] == 3
+    meta(db, 'release', {'sha': sha, 'status': 'failed', 'attempt': 3, 'finished_at': 'again'})
+    log.write_text(r.GO_STEP + '\nunable to resolve git version')
+    assert not r.request(c, db, sha, check=lambda *args: pytest.fail('shared budget exhausted'))
+
+
+def test_frontend_integrity_failure_never_recovers(setup):
+    c, db, sha, _, log, _ = setup
+    log.write_text(r.NPM_STEP + '\nExit handler never called!\nfrontend/Dockerfile\nEINTEGRITY')
+    assert not r.request(c, db, sha, component='frontend',
+                         check=lambda *args: pytest.fail('integrity failure'))
+
+
+def test_frontend_probe_preserves_lock_and_cache(monkeypatch):
+    digest = 'a' * 64
+    content = f'FROM node:22-alpine@sha256:{digest} AS builder\nRUN --mount={r.NPM_CACHE} {r.NPM_STEP}'
+    monkeypatch.setattr(r, 'git', lambda *args: content)
+    monkeypatch.setattr(r.subprocess, 'check_output', lambda *args, **kwargs: b'locked\n')
+    calls = []
+    def run(args, **kwargs):
+        if 'buildx' not in args:
+            return
+        folder = Path(args[-1])
+        assert (folder / 'package-lock.json').read_bytes() == b'locked\n'
+        dockerfile = (folder / 'Dockerfile').read_text()
+        assert r.NPM_CACHE in dockerfile and 'npm ci --offline' in dockerfile
+        assert '--ignore-scripts' not in dockerfile
+        assert args[args.index('--network')+1] == 'none' and '--no-cache' not in args
+        calls.append(next(arg for arg in args if arg.startswith('RECOVERY_PROBE_NONCE=')))
+    monkeypatch.setattr(r.subprocess, 'run', run)
+    r.probe_frontend({'bare': '/fake'}, 'b' * 40)
+    r.probe_frontend({'bare': '/fake'}, 'b' * 40)
+    assert len(calls) == 2 and calls[0] != calls[1]
