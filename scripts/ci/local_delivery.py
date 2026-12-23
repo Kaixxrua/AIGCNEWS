@@ -410,6 +410,12 @@ def release_once(config,db):
     candidate=meta(db,'validated_main').get('sha')
     if not candidate:return False
     main=git(config,'rev-parse','refs/heads/main')
+    if resume and previous.get('recovery_stage') == 'mcp-build' and previous.get('sha') != main:
+        # A pre-build recovery has not begun; prefer newly validated main.
+        if candidate != main:return False
+        previous={**previous,'status':'failed','reason':'MCP recovery superseded by validated main'}
+        meta(db,'release',previous)
+        resume=False
     if resume:
         candidate = previous['sha']
         if not ancestor(config, candidate, main):
@@ -440,7 +446,7 @@ def release_once(config,db):
             import shutil
             shutil.copy2(root/'release.log', root/f'attempt-{attempt-1}.log')
     meta(db,'release',{'sha':candidate,'status':'deploying','attempt':attempt,'ui_catalog_sha256':ui_catalog,
-                       'reason':'worktree environment recovered; retry release only' if retry else
+                       'reason':previous.get('reason','worktree environment recovered; retry release only') if retry else
                                 'UI catalog updated' if content_release else 'validated main',
                        'started_at':now()});snapshot(config,db)
     delivered=False
@@ -583,7 +589,7 @@ def notify(config,db):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('--config',type=Path,default=DEFAULT)
-    parser.add_argument('action',choices=['submit','ci','release','mirror','status','notify'])
+    parser.add_argument('action',choices=['submit','ci','release','mirror','status','notify','retry-mcp-build'])
     parser.add_argument('--branch');parser.add_argument('--sha');parser.add_argument('--pr',type=int)
     parser.add_argument('--loop',action='store_true')
     args=parser.parse_args()
@@ -597,7 +603,14 @@ def main():
     db=database(config)
     if args.action=='submit':submit(config,db,args.branch,args.sha,args.pr);snapshot(config,db);return
     if args.action=='status':print(json.dumps(snapshot(config,db),ensure_ascii=False));return
-    with lock(config,args.action):
+    with lock(config,'release' if args.action=='retry-mcp-build' else args.action):
+        if args.action=='retry-mcp-build':
+            from mcp_build_recovery import request
+            if not request(config,db,args.sha):
+                raise SystemExit('MCP build recovery refused; exact eligible failed release and offline cache required')
+            snapshot(config,db)
+            print('MCP build recovery queued for '+args.sha)
+            return
         if args.action=='release' and meta(db,'release').get('status')=='deploying':
             from release_progress import read
             prior = meta(db, 'release')

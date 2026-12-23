@@ -140,6 +140,9 @@ operation、实例、日志归属或退出码缺失时拒绝通过，并按原 r
 未完成切换或不可重试的错误都不能进入这条恢复路径。
 需要修改代码或受版本管理的配置时才回到开发验证流程。
 
+For an exhausted, pre-deploy MCP Go dependency-fetch failure, the installed versioned controller provides an explicit operator-only recovery: drain and stop only the idle release controller, then invoke its trusted `local_delivery.py retry-mcp-build --sha <full validated main SHA>` and resume the release controller. It accepts exactly one additional attempt per SHA, requires the full five-gate CI receipt for current main and a failed build-stage receipt, rejects checksum/security failures and any origin switch, and independently reruns the exact locked Go dependency check offline in the default builder before atomically queuing a retry. It never deploys directly or changes the retry budget for other failures; a newer validated main supersedes an unstarted recovery. If the probe fails, do not retry production or edit the queue.
+
+
 ## GitHub 代码与 PR 留档（不运行 Actions）
 
 mirror 控制器仅在 `release=delivered`，且生产 active SHA、frontend digest 与所有公网边缘回执一致后写入 GitHub。仓库级 Actions 必须关闭；每次 Git push 和创建 PR 前再次检查，配置被重新开启时同步失败并保留 pending，不影响本地 CI/发布。不依赖提交消息中的 skip-ci，不调用 Actions 或 GitHub 合并 API。

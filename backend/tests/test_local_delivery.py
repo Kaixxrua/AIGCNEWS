@@ -604,3 +604,20 @@ def test_transient_release_retry_keeps_candidate_when_main_advances(setup, monke
     assert d.meta(db, 'release')['status'] == 'delivered'
     assert pruned == [base]
     assert d.meta(db, 'image_retention')['status'] == 'pruned'
+
+
+def test_superseded_mcp_build_recovery_uses_new_main(setup, monkeypatch):
+    c, db, base, head = setup
+    d.git(c, 'update-ref', 'refs/heads/main', head, base)
+    d.meta(db, 'validated_main', {'sha': head})
+    d.meta(db, 'release', {'sha': base, 'status': 'retrying', 'attempt': 3, 'retry_at': 0,
+                           'recovery_stage': 'mcp-build'})
+    calls = []
+    def fail(config, script, args, log, timeout):
+        calls.append(args[args.index('--sha')+1])
+        raise RuntimeError('simulated build interruption')
+    monkeypatch.setattr(d, 'trusted_run', fail)
+    assert d.release_once(c, db)
+    assert calls == [head]
+    assert d.meta(db, 'release')['sha'] == head
+    assert d.meta(db, 'release')['attempt'] == 1
