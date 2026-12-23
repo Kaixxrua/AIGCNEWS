@@ -21,7 +21,12 @@ RUN --mount=type=cache,id=aigcnews-go-mod,target=/go/pkg/mod,sharing=locked \
 
 FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
 # Phase 2 的 embedding/rerank/GitHub fallback 都走 HTTPS；运行镜像预装根证书。
-RUN apk add --no-cache ca-certificates && adduser -D -u 1000 appuser
+# The pinned Alpine image already contains the trusted CA bundle. Fail closed
+# if a future base image changes that; no package mirror is needed at runtime.
+RUN apk info -e ca-certificates-bundle \
+    && test -s /etc/ssl/certs/ca-certificates.crt \
+    && test -s /etc/ssl/cert.pem \
+    && adduser -D -u 1000 appuser
 COPY --from=build /out/mcp-server /usr/local/bin/mcp-server
 USER 1000
 EXPOSE 8000
